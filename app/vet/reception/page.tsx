@@ -1,16 +1,16 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useMemo } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabaseClient";
 import {
   Building2,
   LogOut,
-  Loader2,
   AlertTriangle,
   CheckCircle2,
   Stethoscope,
+  X,
 } from "lucide-react";
 import ReceptionSearchAndAdmit from "@/components/vet/ReceptionSearchAndAdmit";
 import ReceptionLiveQueue, {
@@ -18,13 +18,23 @@ import ReceptionLiveQueue, {
   WaitingRoomItem,
 } from "@/components/vet/ReceptionLiveQueue";
 
-function extractUid(cards: any): string {
-  if (Array.isArray(cards) && cards.length > 0) return cards[0]?.uid || "Sin chip";
-  if (cards?.uid) return cards.uid;
+interface CardRelation {
+  uid: string | null;
+}
+
+function extractUid(
+  cards: CardRelation | CardRelation[] | null | undefined
+): string {
+  if (Array.isArray(cards) && cards.length > 0) {
+    return cards[0]?.uid || "Sin chip";
+  }
+  if (!Array.isArray(cards) && cards?.uid) {
+    return cards.uid;
+  }
   return "Sin chip";
 }
 
-function extractFirst(val: any) {
+function extractFirst<T>(val: T | T[] | null | undefined): T | null {
   if (Array.isArray(val)) return val[0] || null;
   return val || null;
 }
@@ -33,6 +43,7 @@ export default function VetReceptionPage() {
   const router = useRouter();
 
   const [loading, setLoading] = useState(true);
+  const [signingOut, setSigningOut] = useState(false);
   const [userId, setUserId] = useState<string>("");
   const [userRole, setUserRole] = useState<string>("");
   const [staffName, setStaffName] = useState<string>("");
@@ -85,8 +96,8 @@ export default function VetReceptionPage() {
       const mapped: WaitingRoomItem[] = data
         .filter((row: any) => row.pets !== null)
         .map((row: any) => {
-          const pet = extractFirst(row.pets);
-          const owner = extractFirst(pet?.profiles);
+          const pet = extractFirst<any>(row.pets);
+          const owner = extractFirst<any>(pet?.profiles);
           return {
             id: row.id,
             pet_id: row.pet_id,
@@ -110,16 +121,18 @@ export default function VetReceptionPage() {
   }, []);
 
   useEffect(() => {
+    let isMounted = true;
     let channel: ReturnType<typeof supabase.channel> | null = null;
 
     async function initReception() {
       try {
         const {
           data: { user },
+          error: authError,
         } = await supabase.auth.getUser();
 
-        if (!user) {
-          router.push("/vet/login");
+        if (authError || !user) {
+          router.replace("/vet/login");
           return;
         }
 
@@ -130,13 +143,13 @@ export default function VetReceptionPage() {
           .single();
 
         if (profileError || !profile) {
-          router.push("/vet/login");
+          router.replace("/vet/login");
           return;
         }
 
         const allowedRoles = ["reception", "clinic_admin", "vet", "owner"];
         if (!allowedRoles.includes(profile.role)) {
-          router.push("/vet/login");
+          router.replace("/vet/login");
           return;
         }
 
@@ -150,11 +163,13 @@ export default function VetReceptionPage() {
             .single();
 
           if (!vetData || vetData.status !== "approved") {
-            router.push("/vet/login");
+            router.replace("/vet/login");
             return;
           }
           resolvedBranchId = vetData.branch_id || resolvedBranchId;
         }
+
+        if (!isMounted) return;
 
         if (!resolvedBranchId) {
           setFeedback({
@@ -170,38 +185,46 @@ export default function VetReceptionPage() {
         setStaffName(profile.full_name || "Recepción");
         setBranchId(resolvedBranchId);
 
-        const { data: branchData } = await supabase
-          .from("clinic_branches")
-          .select("id, name, city, clinics(name)")
-          .eq("id", resolvedBranchId)
-          .single();
+        // Consultas iniciales en paralelo para reducir latencia en 4G
+        const [branchRes, vetBranchesRes, directVetsRes] = await Promise.all([
+          supabase
+            .from("clinic_branches")
+            .select("id, name, city, clinics(name)")
+            .eq("id", resolvedBranchId)
+            .single(),
+          supabase
+            .from("vet_branches")
+            .select("vet_id")
+            .eq("branch_id", resolvedBranchId),
+          supabase
+            .from("vet_profiles")
+            .select("id")
+            .eq("branch_id", resolvedBranchId)
+            .eq("status", "approved"),
+          loadQueue(resolvedBranchId),
+        ]);
 
-        if (branchData) {
-          const clinicObj = extractFirst((branchData as any).clinics);
+        if (!isMounted) return;
+
+        if (branchRes.data) {
+          const clinicObj = extractFirst<{ name?: string }>(
+            (branchRes.data as any).clinics
+          );
           const clinicName = clinicObj?.name ? `${clinicObj.name} • ` : "";
-          setBranchLabel(`${clinicName}${branchData.name}`);
+          setBranchLabel(`${clinicName}${branchRes.data.name}`);
         }
 
-        const { data: vetBranchRows, error: vbError } = await supabase
-          .from("vet_branches")
-          .select("vet_id")
-          .eq("branch_id", resolvedBranchId);
-
-        if (vbError) {
-          console.error("Error leyendo vet_branches:", vbError);
+        if (vetBranchesRes.error) {
+          console.error("Error leyendo vet_branches:", vetBranchesRes.error);
         }
 
         const candidateVetIds = new Set<string>(
-          (vetBranchRows || []).map((r: any) => r.vet_id).filter(Boolean)
+          (vetBranchesRes.data || [])
+            .map((r: { vet_id: string | null }) => r.vet_id)
+            .filter((id): id is string => Boolean(id))
         );
 
-        const { data: directVets } = await supabase
-          .from("vet_profiles")
-          .select("id")
-          .eq("branch_id", resolvedBranchId)
-          .eq("status", "approved");
-
-        (directVets || []).forEach((v: any) => {
+        (directVetsRes.data || []).forEach((v: { id: string | null }) => {
           if (v.id) candidateVetIds.add(v.id);
         });
 
@@ -221,15 +244,17 @@ export default function VetReceptionPage() {
                 .in("id", vetIdsArray),
             ]);
 
+          if (!isMounted) return;
+
           const nameById = new Map<string, string>(
-            (vetUserProfiles || []).map((p: any) => [
+            (vetUserProfiles || []).map((p: { id: string; full_name: string | null }) => [
               p.id,
               p.full_name || "Veterinario",
             ])
           );
 
           const mappedVets: BranchVet[] = (approvedVetProfiles || []).map(
-            (vp: any) => ({
+            (vp: { id: string; license_number: string | null }) => ({
               id: vp.id,
               full_name: nameById.get(vp.id) || "Veterinario",
               license_number: vp.license_number || "",
@@ -240,8 +265,6 @@ export default function VetReceptionPage() {
         } else {
           setBranchVets([]);
         }
-
-        await loadQueue(resolvedBranchId);
 
         channel = supabase
           .channel(`reception-waiting-room-${resolvedBranchId}`)
@@ -260,14 +283,23 @@ export default function VetReceptionPage() {
           .subscribe();
       } catch (error) {
         console.error("Error inicializando mesa de entrada:", error);
+        if (isMounted) {
+          setFeedback({
+            type: "error",
+            text: "No pudimos inicializar el mostrador. Revisá tu conexión.",
+          });
+        }
       } finally {
-        setLoading(false);
+        if (isMounted) {
+          setLoading(false);
+        }
       }
     }
 
     initReception();
 
     return () => {
+      isMounted = false;
       if (channel) {
         supabase.removeChannel(channel);
       }
@@ -275,8 +307,13 @@ export default function VetReceptionPage() {
   }, [router, loadQueue]);
 
   const handleLogout = async () => {
-    await supabase.auth.signOut();
-    router.push("/vet/login");
+    setSigningOut(true);
+    try {
+      await supabase.auth.signOut();
+      router.replace("/vet/login");
+    } finally {
+      setSigningOut(false);
+    }
   };
 
   const handleAdmitted = async (admittedName: string) => {
@@ -293,71 +330,77 @@ export default function VetReceptionPage() {
     id: string,
     newStatus: "completed" | "cancelled"
   ) => {
+    if (!branchId) return;
     setUpdatingId(id);
     try {
       const { error } = await supabase
         .from("waiting_room")
         .update({ status: newStatus })
-        .eq("id", id);
+        .eq("id", id)
+        .eq("branch_id", branchId);
 
       if (error) throw error;
-      if (branchId) {
-        await loadQueue(branchId);
-      }
+      await loadQueue(branchId);
     } catch (err) {
       console.error("Error actualizando turno:", err);
+      setFeedback({
+        type: "error",
+        text: "No se pudo actualizar el estado del turno. Intentá nuevamente.",
+      });
     } finally {
       setUpdatingId(null);
     }
   };
 
-  if (loading) {
-    return (
-      <div className="min-h-screen bg-petlight flex items-center justify-center">
-        <Loader2 className="w-10 h-10 animate-spin text-petgreen" />
-      </div>
-    );
-  }
+  const waitingCount = useMemo(
+    () => queue.filter((q) => q.status === "waiting").length,
+    [queue]
+  );
 
-  const waitingCount = queue.filter((q) => q.status === "waiting").length;
-  const waitingPetIds = queue
-    .filter((q) => q.status === "waiting")
-    .map((q) => q.pet_id);
+  const waitingPetIds = useMemo(
+    () => queue.filter((q) => q.status === "waiting").map((q) => q.pet_id),
+    [queue]
+  );
 
   return (
-    <main className="min-h-screen bg-petlight pb-12 overflow-x-hidden">
-      <nav className="bg-petblue text-white shadow-md">
-        <div className="max-w-7xl mx-auto px-4 py-4 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 bg-white/10 rounded-xl flex items-center justify-center border border-white/10">
+    <main className="min-h-screen bg-petlight text-petblue pb-14 overflow-x-hidden">
+      {/* Barra Superior */}
+      <nav className="bg-petblue text-white border-b border-white/10">
+        <div className="max-w-7xl mx-auto px-4 py-3.5 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 bg-white/10 rounded-xl flex items-center justify-center border border-white/10 shrink-0">
               <Building2 className="w-5 h-5 text-petgreen" />
             </div>
-            <div>
-              <span className="font-bold tracking-wide text-base block">
+            <div className="min-w-0">
+              <span className="font-bold tracking-tight text-sm sm:text-base block truncate">
                 Mesa de Entrada • Mostrador
               </span>
-              <span className="text-xs text-slate-300">
-                {staffName} {branchLabel ? `• ${branchLabel}` : ""}
+              <span className="text-xs text-slate-300 block truncate">
+                {staffName}
+                {branchLabel ? ` • ${branchLabel}` : ""}
               </span>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
             {(userRole === "vet" || userRole === "owner") && (
               <Link
                 href="/vet/dashboard"
-                className="flex items-center min-h-[44px] gap-1.5 bg-white/10 hover:bg-white/20 text-white text-xs font-bold py-2 px-4 rounded-xl border border-white/15 transition-all"
+                className="min-h-[44px] inline-flex items-center justify-center gap-1.5 bg-white/10 hover:bg-white/20 text-white text-xs font-semibold px-3.5 rounded-xl border border-white/15 transition-colors"
               >
                 <Stethoscope className="w-4 h-4 text-petgreen" />
                 <span>Panel Veterinario</span>
               </Link>
             )}
-            <span className="text-xs bg-emerald-500/20 text-petgreen px-3 py-2 min-h-[44px] flex items-center rounded-xl border border-emerald-500/30 font-semibold whitespace-nowrap">
-              ● Sala Activa ({waitingCount})
+            <span className="min-h-[44px] inline-flex items-center gap-2 text-xs bg-white/10 text-white px-3.5 rounded-xl border border-white/10 font-semibold whitespace-nowrap">
+              <span className="w-2 h-2 rounded-full bg-petgreen" />
+              <span>Sala Activa ({waitingCount})</span>
             </span>
             <button
+              type="button"
               onClick={handleLogout}
-              className="flex items-center min-h-[44px] gap-1.5 bg-red-500/20 hover:bg-red-500/30 text-red-200 text-xs font-bold py-2 px-4 rounded-xl border border-red-500/30 transition-all cursor-pointer"
+              disabled={signingOut}
+              className="min-h-[44px] inline-flex items-center justify-center gap-1.5 text-slate-200 hover:text-white hover:bg-white/10 text-xs font-semibold px-3.5 rounded-xl border border-white/15 transition-colors cursor-pointer disabled:opacity-60 ml-auto sm:ml-0"
             >
               <LogOut className="w-4 h-4" />
               <span>Salir</span>
@@ -366,52 +409,64 @@ export default function VetReceptionPage() {
         </div>
       </nav>
 
-      <div className="w-[92%] sm:max-w-7xl mx-auto mt-6 space-y-6">
+      <div className="max-w-7xl mx-auto px-4 mt-6 space-y-6">
         {feedback && (
           <div
-            className={`p-4 rounded-2xl border flex items-center justify-between gap-3 text-sm font-semibold shadow-sm ${
+            role="status"
+            className={`px-4 py-3 rounded-2xl border flex items-center justify-between gap-3 text-sm font-semibold ${
               feedback.type === "success"
                 ? "bg-emerald-50 border-emerald-200 text-emerald-800"
                 : "bg-red-50 border-red-200 text-red-700"
             }`}
           >
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2.5 min-w-0">
               {feedback.type === "success" ? (
                 <CheckCircle2 className="w-5 h-5 text-petgreen shrink-0" />
               ) : (
                 <AlertTriangle className="w-5 h-5 text-red-500 shrink-0" />
               )}
-              <span>{feedback.text}</span>
+              <span className="leading-snug">{feedback.text}</span>
             </div>
             <button
               type="button"
+              aria-label="Cerrar notificación"
               onClick={() => setFeedback(null)}
-              className="text-xs opacity-70 hover:opacity-100 font-bold"
+              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl opacity-70 hover:opacity-100 cursor-pointer shrink-0 -mr-1.5"
             >
-              Cerrar
+              <X className="w-4 h-4" />
             </button>
           </div>
         )}
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <ReceptionSearchAndAdmit
-            branchId={branchId}
-            userId={userId}
-            branchVets={branchVets}
-            waitingPetIds={waitingPetIds}
-            onAdmitted={handleAdmitted}
-            onError={(msg) => setFeedback({ type: "error", text: msg })}
-            onClearFeedback={() => setFeedback(null)}
-          />
+        {loading ? (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start animate-pulse">
+            <div className="lg:col-span-7 space-y-5">
+              <div className="h-36 bg-slate-200/80 rounded-2xl" />
+              <div className="h-64 bg-white rounded-2xl border border-slate-200/70" />
+            </div>
+            <div className="lg:col-span-5 h-96 bg-white rounded-2xl border border-slate-200/70" />
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <ReceptionSearchAndAdmit
+              branchId={branchId}
+              userId={userId}
+              branchVets={branchVets}
+              waitingPetIds={waitingPetIds}
+              onAdmitted={handleAdmitted}
+              onError={(msg) => setFeedback({ type: "error", text: msg })}
+              onClearFeedback={() => setFeedback(null)}
+            />
 
-          <ReceptionLiveQueue
-            queue={queue}
-            branchVets={branchVets}
-            updatingId={updatingId}
-            onRefresh={() => branchId && loadQueue(branchId)}
-            onUpdateStatus={handleUpdateQueueStatus}
-          />
-        </div>
+            <ReceptionLiveQueue
+              queue={queue}
+              branchVets={branchVets}
+              updatingId={updatingId}
+              onRefresh={() => branchId && loadQueue(branchId)}
+              onUpdateStatus={handleUpdateQueueStatus}
+            />
+          </div>
+        )}
       </div>
     </main>
   );
